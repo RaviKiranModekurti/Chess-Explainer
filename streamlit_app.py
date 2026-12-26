@@ -151,23 +151,59 @@ Output:
     }
 
 
-def extract_round_id(url_or_id: str) -> str:
-    match = re.search(r"([A-Za-z0-9]{8})/?$", url_or_id.strip().split("?")[0].split("#")[0])
-    return match.group(1) if match else url_or_id.strip()
+def fetch_lichess_from_url(url_or_id: str) -> tuple[list[chess.pgn.Game], str]:
+    """Detects whether the input is a single Lichess game URL or a broadcast round URL and fetches it."""
+    raw = url_or_id.strip()
+    clean = raw.split("?")[0].split("#")[0].rstrip("/")
 
+    # Case 1: Broadcast URL (e.g. https://lichess.org/broadcast/.../G7tjsOmv)
+    if "/broadcast/" in clean:
+        match = re.search(r"([A-Za-z0-9]{8})$", clean)
+        if not match:
+            raise ValueError("Could not find an 8-character Broadcast Round ID in that URL.")
+        round_id = match.group(1)
+        url = f"https://lichess.org/api/broadcast/round/{round_id}.pgn"
+        r = requests.get(url, timeout=15)
+        r.raise_for_status()
+        pgn_io = io.StringIO(r.text)
+        games = []
+        while (g := chess.pgn.read_game(pgn_io)) is not None:
+            games.append(g)
+        return games, f"Loaded {len(games)} games from broadcast round `{round_id}`."
 
-def fetch_latest_round_games(round_id: str) -> list[chess.pgn.Game]:
-    url = f"https://lichess.org/api/broadcast/round/{round_id}.pgn"
-    r = requests.get(url, timeout=15)
-    r.raise_for_status()
-    pgn_io = io.StringIO(r.text)
-    games = []
-    while True:
-        game = chess.pgn.read_game(pgn_io)
-        if game is None:
-            break
-        games.append(game)
-    return games
+    # Case 2: Single Lichess game URL (e.g. https://lichess.org/AbCdEfGh or .../AbCdEfGh1234/black)
+    game_match = re.search(r"lichess\.org/([A-Za-z0-9]{8})", clean)
+    if game_match:
+        game_id = game_match.group(1)
+        url = f"https://lichess.org/game/export/{game_id}?clocks=false&evals=false&opening=true"
+        r = requests.get(url, timeout=15)
+        r.raise_for_status()
+        game = chess.pgn.read_game(io.StringIO(r.text))
+        if not game:
+            raise ValueError(f"No PGN returned for game `{game_id}`.")
+        return [game], f"Loaded single game `{game_id}`."
+
+    # Case 3: Plain 8-char ID pasted directly — try single game first, then broadcast round
+    id_match = re.fullmatch(r"[A-Za-z0-9]{8}", clean)
+    if id_match:
+        obj_id = id_match.group(0)
+        r_game = requests.get(
+            f"https://lichess.org/game/export/{obj_id}?clocks=false&evals=false&opening=true",
+            timeout=15,
+        )
+        if r_game.status_code == 200 and r_game.text.strip():
+            game = chess.pgn.read_game(io.StringIO(r_game.text))
+            if game:
+                return [game], f"Loaded single game `{obj_id}`."
+        r_bc = requests.get(f"https://lichess.org/api/broadcast/round/{obj_id}.pgn", timeout=15)
+        r_bc.raise_for_status()
+        pgn_io = io.StringIO(r_bc.text)
+        games = []
+        while (g := chess.pgn.read_game(pgn_io)) is not None:
+            games.append(g)
+        return games, f"Loaded {len(games)} games from broadcast round `{obj_id}`."
+
+    raise ValueError("Please paste a valid Lichess game URL, broadcast round URL, or 8-character ID.")
 
 
 def render_variation_controls(base_board: chess.Board, state_key: str):
@@ -176,7 +212,6 @@ def render_variation_controls(base_board: chess.Board, state_key: str):
         st.session_state[state_key] = []
     var_ucis: list[str] = st.session_state[state_key]
 
-    # Rebuild current board from base_board + custom moves
     board_before_last = base_board.copy()
     current_board = base_board.copy()
     var_moves: list[chess.Move] = []
@@ -192,7 +227,6 @@ def render_variation_controls(base_board: chess.Board, state_key: str):
         _, var_pgn = format_moves_from_board(base_board, var_moves)
         st.caption(f"Custom line: `{var_pgn}`")
 
-    # Legal moves dropdown for quick clicking
     legal_map = {current_board.san(m): m for m in current_board.legal_moves}
     legal_sans = sorted(legal_map.keys())
 
@@ -210,7 +244,6 @@ def render_variation_controls(base_board: chess.Board, state_key: str):
                 st.session_state[state_key].append(legal_map[chosen_san].uci())
                 st.rerun()
 
-        # Optional text input form (auto-clears after pressing Enter / Play)
         with st.form(f"{state_key}_form", clear_on_submit=True):
             c_txt, c_sub = st.columns([2, 1])
             with c_txt:
@@ -287,7 +320,6 @@ def render_game_explorer(game: chess.pgn.Game, title: str, key_prefix: str, acti
     game_board_after = game_board_before.copy()
     game_board_after.push(game_move)
 
-    # Separate variation state per selected ply so switching moves starts fresh
     var_key = f"{key_prefix}_var_{chosen_idx}"
 
     col_board, col_info = st.columns([1.1, 1])
@@ -335,21 +367,20 @@ with st.sidebar:
         st.warning("No Gemini API key configured yet.")
     flip_board = st.checkbox("Flip board (Black's view)", value=False)
 
-tab_live, tab_pgn, tab_sandbox = st.tabs(["Live Lichess Broadcast", "Upload PGN", "Analysis Board (Sandbox)"])
+tab_live, tab_pgn, tab_sandbox = st.tabs(["Lichess URL / Broadcast", "Upload PGN", "Analysis Board (Sandbox)"])
 
 with tab_live:
     round_input = st.text_input(
-        "Lichess Broadcast Round URL or 8-char Round ID",
-        placeholder="e.g. https://lichess.org/broadcast/.../G7tjsOmv or G7tjsOmv",
+        "Paste a Lichess Game URL, Broadcast Round URL, or 8-char ID",
+        placeholder="e.g. https://lichess.org/AbCdEfGh or https://lichess.org/broadcast/.../G7tjsOmv",
     )
-    if st.button("Fetch Latest Round Games") and round_input:
-        round_id = extract_round_id(round_input)
+    if st.button("Fetch from Lichess") and round_input:
         try:
-            games = fetch_latest_round_games(round_id)
+            games, msg = fetch_lichess_from_url(round_input)
             st.session_state["live_games"] = games
-            st.success(f"Loaded {len(games)} games from round `{round_id}`.")
+            st.success(msg)
         except Exception as e:
-            st.error(f"Could not fetch broadcast: {e}")
+            st.error(f"Could not fetch from Lichess: {e}")
 
     if "live_games" in st.session_state and st.session_state["live_games"]:
         games = st.session_state["live_games"]
@@ -357,7 +388,11 @@ with tab_live:
             f"{g.headers.get('White', '?')} vs {g.headers.get('Black', '?')}"
             for g in games
         ]
-        choice = st.selectbox("Select a live game", range(len(labels)), format_func=lambda i: labels[i])
+        # Skip the game dropdown if only a single game was fetched
+        if len(games) == 1:
+            choice = 0
+        else:
+            choice = st.selectbox("Select a game", range(len(labels)), format_func=lambda i: labels[i])
         render_game_explorer(games[choice], labels[choice], f"live_{choice}", active_key, flip_board)
 
 with tab_pgn:
