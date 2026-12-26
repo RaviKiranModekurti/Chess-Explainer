@@ -152,16 +152,21 @@ Output:
 
 
 def fetch_lichess_from_url(url_or_id: str) -> tuple[list[chess.pgn.Game], str]:
-    """Detects whether the input is a single Lichess game URL or a broadcast round URL and fetches it."""
+    """Detects single Lichess game URLs, broadcast round URLs, or broadcast game URLs."""
     raw = url_or_id.strip()
     clean = raw.split("?")[0].split("#")[0].rstrip("/")
 
-    # Case 1: Broadcast URL (e.g. https://lichess.org/broadcast/.../G7tjsOmv)
+    # Case 1: Broadcast URL — with optional specific Game ID at the end
+    # e.g. .../round-3/Jn7rXaVo  OR  .../round-3/Jn7rXaVo/MvSfYftO
     if "/broadcast/" in clean:
-        match = re.search(r"([A-Za-z0-9]{8})$", clean)
-        if not match:
+        ids = re.findall(r"/([A-Za-z0-9]{8})", clean)
+        if not ids:
             raise ValueError("Could not find an 8-character Broadcast Round ID in that URL.")
-        round_id = match.group(1)
+        if len(ids) >= 2:
+            round_id, target_game_id = ids[-2], ids[-1]
+        else:
+            round_id, target_game_id = ids[-1], None
+
         url = f"https://lichess.org/api/broadcast/round/{round_id}.pgn"
         r = requests.get(url, timeout=15)
         r.raise_for_status()
@@ -169,9 +174,20 @@ def fetch_lichess_from_url(url_or_id: str) -> tuple[list[chess.pgn.Game], str]:
         games = []
         while (g := chess.pgn.read_game(pgn_io)) is not None:
             games.append(g)
+
+        if target_game_id:
+            # Try matching the specific broadcast game via its Lichess GameURL header
+            matched = [
+                g for g in games
+                if target_game_id in g.headers.get("GameURL", "")
+                or target_game_id in g.headers.get("Site", "")
+            ]
+            if matched:
+                return matched, f"Loaded specific broadcast game `{target_game_id}`."
+
         return games, f"Loaded {len(games)} games from broadcast round `{round_id}`."
 
-    # Case 2: Single Lichess game URL (e.g. https://lichess.org/AbCdEfGh or .../AbCdEfGh1234/black)
+    # Case 2: Single regular Lichess game URL (e.g. https://lichess.org/AbCdEfGh)
     game_match = re.search(r"lichess\.org/([A-Za-z0-9]{8})", clean)
     if game_match:
         game_id = game_match.group(1)
