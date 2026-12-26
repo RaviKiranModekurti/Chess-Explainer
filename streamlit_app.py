@@ -2,6 +2,7 @@ import base64
 import io
 import os
 import re
+import time
 import shutil
 import requests
 import chess
@@ -297,7 +298,7 @@ def render_variation_controls(base_board: chess.Board, state_key: str):
 
 
 def render_game_explorer(game: chess.pgn.Game, title: str, key_prefix: str, active_key: str, flip_board: bool):
-    """Shared UI with a clickable move list grid, custom 'what-if' moves, and plain-English explanations."""
+    """Shared UI with Play/Pause, Reset to start, clickable move list, custom moves, and explanations."""
     moves = list(game.mainline_moves())
     if not moves:
         st.write("No moves played yet in this game.")
@@ -305,46 +306,85 @@ def render_game_explorer(game: chess.pgn.Game, title: str, key_prefix: str, acti
 
     labeled_moves, _ = get_move_history(game)
 
-    # Track the currently selected move (ply index, 0-based) in session state
-    idx_key = f"{key_prefix}_selected_idx"
-    if idx_key not in st.session_state or st.session_state[idx_key] >= len(moves):
-        st.session_state[idx_key] = len(moves) - 1
+    # Track current ply (0 = initial starting board, 1..len(moves) = after each move)
+    ply_key = f"{key_prefix}_ply"
+    play_key = f"{key_prefix}_playing"
+    if ply_key not in st.session_state or st.session_state[ply_key] > len(moves):
+        st.session_state[ply_key] = len(moves)
+    if play_key not in st.session_state:
+        st.session_state[play_key] = False
 
-    # Quick Prev / Next buttons + slider
-    c_prev, c_sld, c_next = st.columns([0.6, 3.8, 0.6])
-    with c_prev:
-        if st.button("◀", key=f"{key_prefix}_prev", disabled=st.session_state[idx_key] <= 0, use_container_width=True):
-            st.session_state[idx_key] -= 1
+    # --- Playback Controls: Reset | Prev | Play/Pause | Next | Slider | Speed ---
+    c_rst, c_prev, c_play, c_next, c_sld, c_spd = st.columns([0.9, 0.55, 1.0, 0.55, 2.6, 1.0])
+
+    with c_rst:
+        if st.button("⏮ Reset", key=f"{key_prefix}_reset_board", use_container_width=True):
+            st.session_state[play_key] = False
+            st.session_state[ply_key] = 0
             st.rerun()
+    with c_prev:
+        if st.button("◀", key=f"{key_prefix}_prev", disabled=st.session_state[ply_key] <= 0, use_container_width=True):
+            st.session_state[play_key] = False
+            st.session_state[ply_key] -= 1
+            st.rerun()
+    with c_play:
+        if st.session_state[play_key]:
+            if st.button("⏸ Pause", key=f"{key_prefix}_pause", type="primary", use_container_width=True):
+                st.session_state[play_key] = False
+                st.rerun()
+        else:
+            if st.button("▶ Play", key=f"{key_prefix}_play", use_container_width=True):
+                if st.session_state[ply_key] >= len(moves):
+                    st.session_state[ply_key] = 0  # Auto-restart from beginning if at the end
+                st.session_state[play_key] = True
+                st.rerun()
     with c_next:
-        if st.button("▶", key=f"{key_prefix}_next", disabled=st.session_state[idx_key] >= len(moves) - 1, use_container_width=True):
-            st.session_state[idx_key] += 1
+        if st.button("▶|", key=f"{key_prefix}_next", disabled=st.session_state[ply_key] >= len(moves), use_container_width=True):
+            st.session_state[play_key] = False
+            st.session_state[ply_key] += 1
             st.rerun()
     with c_sld:
-        ply = st.slider(
-            "Scrub through moves (half-move / ply)",
-            1,
+        slider_ply = st.slider(
+            "Scrub through moves",
+            0,
             len(moves),
-            st.session_state[idx_key] + 1,
-            key=f"{key_prefix}_slider_{st.session_state[idx_key]}",
+            st.session_state[ply_key],
+            key=f"{key_prefix}_slider_{st.session_state[ply_key]}",
             label_visibility="collapsed",
         )
-        if ply - 1 != st.session_state[idx_key]:
-            st.session_state[idx_key] = ply - 1
+        if slider_ply != st.session_state[ply_key]:
+            st.session_state[play_key] = False
+            st.session_state[ply_key] = slider_ply
             st.rerun()
+    with c_spd:
+        speed_sec = st.selectbox(
+            "Speed",
+            [0.5, 1.0, 1.5, 2.0],
+            index=1,
+            format_func=lambda s: f"{s}s / move",
+            key=f"{key_prefix}_speed",
+            label_visibility="collapsed",
+        )
 
-    chosen_idx = st.session_state[idx_key]
+    current_ply = st.session_state[ply_key]
 
-    game_board_before = game.board()
-    for m in moves[:chosen_idx]:
-        game_board_before.push(m)
-    game_move = moves[chosen_idx]
-    game_label = labeled_moves[chosen_idx]
+    # Build board state for current_ply
+    if current_ply == 0:
+        game_board_before = game.board()
+        game_board_after = game.board()
+        game_move = None
+        game_label = "Initial Board (Start Position)"
+    else:
+        chosen_idx = current_ply - 1
+        game_board_before = game.board()
+        for m in moves[:chosen_idx]:
+            game_board_before.push(m)
+        game_move = moves[chosen_idx]
+        game_label = labeled_moves[chosen_idx]
+        game_board_after = game_board_before.copy()
+        game_board_after.push(game_move)
 
-    game_board_after = game_board_before.copy()
-    game_board_after.push(game_move)
-
-    var_key = f"{key_prefix}_var_{chosen_idx}"
+    var_key = f"{key_prefix}_var_{current_ply}"
 
     col_board, col_info = st.columns([1.1, 1])
 
@@ -353,7 +393,6 @@ def render_game_explorer(game: chess.pgn.Game, title: str, key_prefix: str, acti
 
         # --- Clickable Move List ---
         with st.container(height=260, border=True):
-            # Pair moves into rows of (move_number, white_idx, black_idx)
             start_turn = game.board().turn
             rows = []
             i = 0
@@ -374,52 +413,70 @@ def render_game_explorer(game: chess.pgn.Game, title: str, key_prefix: str, acti
                 with c_w:
                     if w_idx is not None:
                         w_san = labeled_moves[w_idx].split(" ", 1)[1]
-                        is_active = (w_idx == chosen_idx)
+                        is_active = (w_idx + 1 == current_ply)
                         if st.button(
                             w_san,
                             key=f"{key_prefix}_mv_{w_idx}",
                             type="primary" if is_active else "secondary",
                             use_container_width=True,
                         ):
-                            st.session_state[idx_key] = w_idx
+                            st.session_state[play_key] = False
+                            st.session_state[ply_key] = w_idx + 1
                             st.rerun()
                 with c_b:
                     if b_idx is not None:
                         b_san = labeled_moves[b_idx].split(" ", 1)[1]
-                        is_active = (b_idx == chosen_idx)
+                        is_active = (b_idx + 1 == current_ply)
                         if st.button(
                             b_san,
                             key=f"{key_prefix}_mv_{b_idx}",
                             type="primary" if is_active else "secondary",
                             use_container_width=True,
                         ):
-                            st.session_state[idx_key] = b_idx
+                            st.session_state[play_key] = False
+                            st.session_state[ply_key] = b_idx + 1
                             st.rerun()
 
-        st.write(f"**Selected move:** `{game_label}`")
+        st.write(f"**Current position:** `{game_label}`")
         current_board, var_board_before, var_moves = render_variation_controls(game_board_after, var_key)
 
         if var_moves:
             explain_label = f"Explain My Move ({var_board_before.san(var_moves[-1])})"
             target_before = var_board_before
             target_move = var_moves[-1]
-        else:
+        elif game_move is not None:
             explain_label = f"Explain {game_label}"
             target_before = game_board_before
             target_move = game_move
+        else:
+            explain_label = None
 
-        if st.button(explain_label, key=f"{key_prefix}_explain", type="primary", use_container_width=True):
-            if not active_key:
-                st.error("Please add a Gemini API key in Settings (or Streamlit Secrets).")
-            else:
-                with st.spinner("Running Stockfish + Gemini..."):
-                    res = analyze_and_explain(target_before, target_move, active_key, force_llm=True)
-                st.info(f"**Eval:** {res['eval_before']} → {res['eval_after']} | **Best:** `{res['best']}`")
-                st.write(res["explanation"])
+        if explain_label:
+            if st.button(explain_label, key=f"{key_prefix}_explain", type="primary", use_container_width=True):
+                st.session_state[play_key] = False
+                if not active_key:
+                    st.error("Please add a Gemini API key in Settings (or Streamlit Secrets).")
+                else:
+                    with st.spinner("Running Stockfish + Gemini..."):
+                        res = analyze_and_explain(target_before, target_move, active_key, force_llm=True)
+                    st.info(f"**Eval:** {res['eval_before']} → {res['eval_after']} | **Best:** `{res['best']}`")
+                    st.write(res["explanation"])
+        else:
+            st.caption("Click **▶ Play**, **▶|**, or any move above to start exploring.")
 
     with col_board:
         display_last = var_moves[-1] if var_moves else game_move
         render_board(current_board, last_move=display_last, flip=flip_board)
+
+    # --- Auto-advance loop when Play is active ---
+    if st.session_state[play_key]:
+        if current_ply < len(moves):
+            time.sleep(speed_sec)
+            st.session_state[ply_key] += 1
+            st.rerun()
+        else:
+            st.session_state[play_key] = False
+            st.rerun()
 
 
 # --- Streamlit UI ---
