@@ -45,6 +45,31 @@ def render_board(board: chess.Board, last_move: chess.Move | None = None, flip: 
     )
 
 
+def format_moves_from_board(start_board: chess.Board, moves: list[chess.Move]) -> tuple[list[str], str]:
+    """Formats a sequence of moves into dropdown labels and a numbered PGN-style string."""
+    board = start_board.copy()
+    labeled_moves = []
+    pgn_pairs = []
+    for move in moves:
+        san = board.san(move)
+        move_num = board.fullmove_number
+        if board.turn == chess.WHITE:
+            labeled_moves.append(f"{move_num}. {san}")
+            pgn_pairs.append(f"{move_num}. {san}")
+        else:
+            labeled_moves.append(f"{move_num}... {san}")
+            if pgn_pairs:
+                pgn_pairs[-1] += f" {san}"
+            else:
+                pgn_pairs.append(f"{move_num}... {san}")
+        board.push(move)
+    return labeled_moves, "  ".join(pgn_pairs)
+
+
+def get_move_history(game: chess.pgn.Game) -> tuple[list[str], str]:
+    return format_moves_from_board(game.board(), list(game.mainline_moves()))
+
+
 def format_score(score: chess.engine.PovScore, turn: chess.Color) -> tuple[str, float]:
     s = score.pov(turn)
     if s.is_mate():
@@ -145,6 +170,155 @@ def fetch_latest_round_games(round_id: str) -> list[chess.pgn.Game]:
     return games
 
 
+def render_variation_controls(base_board: chess.Board, state_key: str):
+    """Lets users play custom 'what-if' moves from any board position."""
+    if state_key not in st.session_state:
+        st.session_state[state_key] = []
+    var_ucis: list[str] = st.session_state[state_key]
+
+    # Rebuild current board from base_board + custom moves
+    board_before_last = base_board.copy()
+    current_board = base_board.copy()
+    var_moves: list[chess.Move] = []
+    for uci in var_ucis:
+        m = chess.Move.from_uci(uci)
+        if m in current_board.legal_moves:
+            board_before_last = current_board.copy()
+            current_board.push(m)
+            var_moves.append(m)
+
+    st.markdown("##### Try Your Own Moves")
+    if var_moves:
+        _, var_pgn = format_moves_from_board(base_board, var_moves)
+        st.caption(f"Custom line: `{var_pgn}`")
+
+    # Legal moves dropdown for quick clicking
+    legal_map = {current_board.san(m): m for m in current_board.legal_moves}
+    legal_sans = sorted(legal_map.keys())
+
+    if legal_sans:
+        col_pick, col_btn = st.columns([2, 1])
+        with col_pick:
+            chosen_san = st.selectbox(
+                "Pick a legal move",
+                legal_sans,
+                key=f"{state_key}_pick",
+                label_visibility="collapsed",
+            )
+        with col_btn:
+            if st.button("Play Selected", key=f"{state_key}_play_sel", use_container_width=True):
+                st.session_state[state_key].append(legal_map[chosen_san].uci())
+                st.rerun()
+
+        # Optional text input form (auto-clears after pressing Enter / Play)
+        with st.form(f"{state_key}_form", clear_on_submit=True):
+            c_txt, c_sub = st.columns([2, 1])
+            with c_txt:
+                typed_san = st.text_input(
+                    "Or type a move (e.g. Nf3, exd5, O-O)",
+                    placeholder="Type move (e.g. Nf3, O-O)",
+                    label_visibility="collapsed",
+                )
+            with c_sub:
+                submitted = st.form_submit_button("Play Typed", use_container_width=True)
+            if submitted and typed_san.strip():
+                try:
+                    parsed = current_board.parse_san(typed_san.strip())
+                    st.session_state[state_key].append(parsed.uci())
+                    st.rerun()
+                except Exception:
+                    st.error(f"`{typed_san.strip()}` is not a legal move here.")
+    else:
+        if current_board.is_checkmate():
+            st.warning("Checkmate!")
+        else:
+            st.info("Stalemate / Game over.")
+
+    col_u, col_r = st.columns(2)
+    with col_u:
+        if st.button("Undo Move", key=f"{state_key}_undo", disabled=not var_moves, use_container_width=True):
+            st.session_state[state_key].pop()
+            st.rerun()
+    with col_r:
+        if st.button("Reset Line", key=f"{state_key}_reset", disabled=not var_moves, use_container_width=True):
+            st.session_state[state_key] = []
+            st.rerun()
+
+    return current_board, board_before_last, var_moves
+
+
+def render_game_explorer(game: chess.pgn.Game, title: str, key_prefix: str, active_key: str, flip_board: bool):
+    """Shared UI for viewing the move list, selecting any move, trying custom moves, and explaining."""
+    moves = list(game.mainline_moves())
+    if not moves:
+        st.write("No moves played yet in this game.")
+        return
+
+    labeled_moves, pgn_text = get_move_history(game)
+
+    with st.expander("View full move list (already played moves)", expanded=True):
+        st.code(pgn_text, language=None)
+
+    col_sel, col_sld = st.columns([1, 1.5])
+    with col_sel:
+        selected_idx = st.selectbox(
+            "Jump to a specific move",
+            range(len(labeled_moves)),
+            index=len(labeled_moves) - 1,
+            format_func=lambda i: labeled_moves[i],
+            key=f"{key_prefix}_select",
+        )
+    with col_sld:
+        ply = st.slider(
+            "Or scrub through moves (half-move / ply)",
+            1,
+            len(moves),
+            selected_idx + 1,
+            key=f"{key_prefix}_slider",
+        )
+
+    chosen_idx = ply - 1
+    game_board_before = game.board()
+    for m in moves[:chosen_idx]:
+        game_board_before.push(m)
+    game_move = moves[chosen_idx]
+    game_label = labeled_moves[chosen_idx]
+
+    game_board_after = game_board_before.copy()
+    game_board_after.push(game_move)
+
+    # Separate variation state per selected ply so switching moves starts fresh
+    var_key = f"{key_prefix}_var_{chosen_idx}"
+
+    col_board, col_info = st.columns([1.1, 1])
+    with col_info:
+        st.subheader(title)
+        st.write(f"**Game move:** `{game_label}`")
+        current_board, var_board_before, var_moves = render_variation_controls(game_board_after, var_key)
+
+        if var_moves:
+            explain_label = f"Explain My Move ({var_board_before.san(var_moves[-1])})"
+            target_before = var_board_before
+            target_move = var_moves[-1]
+        else:
+            explain_label = f"Explain {game_label}"
+            target_before = game_board_before
+            target_move = game_move
+
+        if st.button(explain_label, key=f"{key_prefix}_explain", type="primary", use_container_width=True):
+            if not active_key:
+                st.error("Please add a Gemini API key in Settings (or Streamlit Secrets).")
+            else:
+                with st.spinner("Running Stockfish + Gemini..."):
+                    res = analyze_and_explain(target_before, target_move, active_key, force_llm=True)
+                st.info(f"**Eval:** {res['eval_before']} → {res['eval_after']} | **Best:** `{res['best']}`")
+                st.write(res["explanation"])
+
+    with col_board:
+        display_last = var_moves[-1] if var_moves else game_move
+        render_board(current_board, last_move=display_last, flip=flip_board)
+
+
 # --- Streamlit UI ---
 st.set_page_config(page_title="Chess Plain-English Explainer", layout="wide")
 st.title("Chess Plain-English Explainer")
@@ -161,7 +335,7 @@ with st.sidebar:
         st.warning("No Gemini API key configured yet.")
     flip_board = st.checkbox("Flip board (Black's view)", value=False)
 
-tab_live, tab_pgn = st.tabs(["Live Lichess Broadcast", "Upload PGN"])
+tab_live, tab_pgn, tab_sandbox = st.tabs(["Live Lichess Broadcast", "Upload PGN", "Analysis Board (Sandbox)"])
 
 with tab_live:
     round_input = st.text_input(
@@ -184,35 +358,7 @@ with tab_live:
             for g in games
         ]
         choice = st.selectbox("Select a live game", range(len(labels)), format_func=lambda i: labels[i])
-        game = games[choice]
-        moves = list(game.mainline_moves())
-
-        if moves:
-            board_before = game.board()
-            for m in moves[:-1]:
-                board_before.push(m)
-            last_move = moves[-1]
-            last_san = board_before.san(last_move)
-
-            board_after = board_before.copy()
-            board_after.push(last_move)
-
-            col_board, col_info = st.columns([1.1, 1])
-            with col_board:
-                render_board(board_after, last_move=last_move, flip=flip_board)
-            with col_info:
-                st.subheader(labels[choice])
-                st.write(f"**Last move played:** `{last_san}` (Ply {len(moves)})")
-                if st.button("Explain Last Move", key="explain_live"):
-                    if not active_key:
-                        st.error("Please add a Gemini API key in Settings (or Streamlit Secrets).")
-                    else:
-                        with st.spinner("Running Stockfish + Gemini..."):
-                            res = analyze_and_explain(board_before, last_move, active_key, force_llm=True)
-                        st.info(f"**Eval:** {res['eval_before']} → {res['eval_after']} | **Best:** `{res['best']}`")
-                        st.write(res["explanation"])
-        else:
-            st.write("No moves played yet in this game.")
+        render_game_explorer(games[choice], labels[choice], f"live_{choice}", active_key, flip_board)
 
 with tab_pgn:
     uploaded = st.file_uploader("Upload a .pgn file", type=["pgn"])
@@ -231,30 +377,34 @@ with tab_pgn:
                 for g in games
             ]
             g_idx = st.selectbox("Choose a game", range(len(labels)), format_func=lambda i: labels[i], key="pgn_game")
-            game = games[g_idx]
-            moves = list(game.mainline_moves())
+            render_game_explorer(games[g_idx], labels[g_idx], f"pgn_{g_idx}", active_key, flip_board)
 
-            ply = st.slider("Select move (half-move / ply)", 1, len(moves), len(moves))
-            board_before = game.board()
-            for m in moves[: ply - 1]:
-                board_before.push(m)
-            target_move = moves[ply - 1]
-            target_san = board_before.san(target_move)
-
-            board_after = board_before.copy()
-            board_after.push(target_move)
-
-            col_board, col_info = st.columns([1.1, 1])
-            with col_board:
-                render_board(board_after, last_move=target_move, flip=flip_board)
-            with col_info:
-                st.subheader(labels[g_idx])
-                st.write(f"**Move {ply}:** `{target_san}`")
-                if st.button("Explain This Move", key="explain_pgn"):
+with tab_sandbox:
+    fen_input = st.text_input(
+        "Starting FEN (leave blank for standard starting position)",
+        value="",
+        placeholder="e.g. rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+    )
+    try:
+        sandbox_base = chess.Board(fen_input.strip()) if fen_input.strip() else chess.Board()
+        sandbox_key = f"sandbox_var_{sandbox_base.fen()}"
+        col_sb_board, col_sb_info = st.columns([1.1, 1])
+        with col_sb_info:
+            st.subheader("Free Analysis Board")
+            sb_board, sb_before, sb_moves = render_variation_controls(sandbox_base, sandbox_key)
+            if sb_moves:
+                sb_last_san = sb_before.san(sb_moves[-1])
+                if st.button(f"Explain {sb_last_san}", key="sandbox_explain", type="primary", use_container_width=True):
                     if not active_key:
                         st.error("Please add a Gemini API key in Settings (or Streamlit Secrets).")
                     else:
                         with st.spinner("Running Stockfish + Gemini..."):
-                            res = analyze_and_explain(board_before, target_move, active_key, force_llm=True)
+                            res = analyze_and_explain(sb_before, sb_moves[-1], active_key, force_llm=True)
                         st.info(f"**Eval:** {res['eval_before']} → {res['eval_after']} | **Best:** `{res['best']}`")
                         st.write(res["explanation"])
+            else:
+                st.caption("Play a move to analyze and get a plain-English explanation.")
+        with col_sb_board:
+            render_board(sb_board, last_move=sb_moves[-1] if sb_moves else None, flip=flip_board)
+    except ValueError:
+        st.error("Invalid FEN string. Please check and try again.")
