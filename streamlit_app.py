@@ -107,13 +107,13 @@ def analyze_and_explain(
         best_info = engine.analyse(board_before, chess.engine.Limit(time=think_time))
         best_move = best_info["pv"][0]
         best_san = board_before.san(best_move)
-        best_eval_str, best_eval_num = format_score(best_info["score"], board_before.turn)
+        best_eval_str, best_eval_num = format_score(best_info["score"], chess.WHITE)
         best_line = pv_to_san(board_before, best_info["pv"])
 
         board_after = board_before.copy()
         board_after.push(played_move)
         after_info = engine.analyse(board_after, chess.engine.Limit(time=think_time))
-        played_eval_str, played_eval_num = format_score(after_info["score"], board_before.turn)
+        played_eval_str, played_eval_num = format_score(after_info["score"], chess.WHITE)
         refutation_line = pv_to_san(board_after, after_info.get("pv", []))
 
     swing = abs(best_eval_num - played_eval_num)
