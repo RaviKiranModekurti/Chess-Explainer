@@ -1,3 +1,4 @@
+import base64
 import io
 import os
 import re
@@ -5,6 +6,7 @@ import shutil
 import requests
 import chess
 import chess.pgn
+import chess.svg
 import chess.engine
 import streamlit as st
 from google import genai
@@ -23,6 +25,24 @@ def get_api_key(user_key: str) -> str:
     if "GEMINI_API_KEY" in st.secrets:
         return st.secrets["GEMINI_API_KEY"]
     return os.environ.get("GEMINI_API_KEY", "")
+
+
+def render_board(board: chess.Board, last_move: chess.Move | None = None, flip: bool = False, size: int = 420):
+    """Renders a crisp SVG chessboard directly inside Streamlit."""
+    check_sq = board.king(board.turn) if board.is_check() else None
+    orientation = chess.BLACK if flip else chess.WHITE
+    svg = chess.svg.board(
+        board=board,
+        orientation=orientation,
+        lastmove=last_move,
+        check=check_sq,
+        size=size,
+    )
+    b64 = base64.b64encode(svg.encode("utf-8")).decode("utf-8")
+    st.markdown(
+        f'<div style="display:flex; justify-content:center;"><img src="data:image/svg+xml;base64,{b64}" width="{size}"/></div>',
+        unsafe_allow_html=True,
+    )
 
 
 def format_score(score: chess.engine.PovScore, turn: chess.Color) -> tuple[str, float]:
@@ -126,7 +146,7 @@ def fetch_latest_round_games(round_id: str) -> list[chess.pgn.Game]:
 
 
 # --- Streamlit UI ---
-st.set_page_config(page_title="Chess Plain-English Explainer", layout="centered")
+st.set_page_config(page_title="Chess Plain-English Explainer", layout="wide")
 st.title("Chess Plain-English Explainer")
 
 with st.sidebar:
@@ -139,6 +159,7 @@ with st.sidebar:
     active_key = get_api_key(user_api_key)
     if not active_key:
         st.warning("No Gemini API key configured yet.")
+    flip_board = st.checkbox("Flip board (Black's view)", value=False)
 
 tab_live, tab_pgn = st.tabs(["Live Lichess Broadcast", "Upload PGN"])
 
@@ -165,20 +186,31 @@ with tab_live:
         choice = st.selectbox("Select a live game", range(len(labels)), format_func=lambda i: labels[i])
         game = games[choice]
         moves = list(game.mainline_moves())
+
         if moves:
-            board = game.board()
+            board_before = game.board()
             for m in moves[:-1]:
-                board.push(m)
+                board_before.push(m)
             last_move = moves[-1]
-            st.write(f"**Last move played:** `{board.san(last_move)}` (Move {len(moves)})")
-            if st.button("Explain Last Move", key="explain_live"):
-                if not active_key:
-                    st.error("Please add a Gemini API key in Settings (or Streamlit Secrets).")
-                else:
-                    with st.spinner("Running Stockfish + Gemini..."):
-                        res = analyze_and_explain(board, last_move, active_key, force_llm=True)
-                    st.info(f"**Eval:** {res['eval_before']} → {res['eval_after']} | **Best:** `{res['best']}`")
-                    st.write(res["explanation"])
+            last_san = board_before.san(last_move)
+
+            board_after = board_before.copy()
+            board_after.push(last_move)
+
+            col_board, col_info = st.columns([1.1, 1])
+            with col_board:
+                render_board(board_after, last_move=last_move, flip=flip_board)
+            with col_info:
+                st.subheader(labels[choice])
+                st.write(f"**Last move played:** `{last_san}` (Ply {len(moves)})")
+                if st.button("Explain Last Move", key="explain_live"):
+                    if not active_key:
+                        st.error("Please add a Gemini API key in Settings (or Streamlit Secrets).")
+                    else:
+                        with st.spinner("Running Stockfish + Gemini..."):
+                            res = analyze_and_explain(board_before, last_move, active_key, force_llm=True)
+                        st.info(f"**Eval:** {res['eval_before']} → {res['eval_after']} | **Best:** `{res['best']}`")
+                        st.write(res["explanation"])
         else:
             st.write("No moves played yet in this game.")
 
@@ -203,17 +235,26 @@ with tab_pgn:
             moves = list(game.mainline_moves())
 
             ply = st.slider("Select move (half-move / ply)", 1, len(moves), len(moves))
-            board = game.board()
+            board_before = game.board()
             for m in moves[: ply - 1]:
-                board.push(m)
+                board_before.push(m)
             target_move = moves[ply - 1]
-            st.write(f"**Move {ply}:** `{board.san(target_move)}`")
+            target_san = board_before.san(target_move)
 
-            if st.button("Explain This Move", key="explain_pgn"):
-                if not active_key:
-                    st.error("Please add a Gemini API key in Settings (or Streamlit Secrets).")
-                else:
-                    with st.spinner("Running Stockfish + Gemini..."):
-                        res = analyze_and_explain(board, target_move, active_key, force_llm=True)
-                    st.info(f"**Eval:** {res['eval_before']} → {res['eval_after']} | **Best:** `{res['best']}`")
-                    st.write(res["explanation"])
+            board_after = board_before.copy()
+            board_after.push(target_move)
+
+            col_board, col_info = st.columns([1.1, 1])
+            with col_board:
+                render_board(board_after, last_move=target_move, flip=flip_board)
+            with col_info:
+                st.subheader(labels[g_idx])
+                st.write(f"**Move {ply}:** `{target_san}`")
+                if st.button("Explain This Move", key="explain_pgn"):
+                    if not active_key:
+                        st.error("Please add a Gemini API key in Settings (or Streamlit Secrets).")
+                    else:
+                        with st.spinner("Running Stockfish + Gemini..."):
+                            res = analyze_and_explain(board_before, target_move, active_key, force_llm=True)
+                        st.info(f"**Eval:** {res['eval_before']} → {res['eval_after']} | **Best:** `{res['best']}`")
+                        st.write(res["explanation"])
